@@ -1,222 +1,247 @@
-"""BTC race 24h bot — slow asymmetric EMA trend-follower (Akun 1).
+#!/usr/bin/env python3
+"""BTC Race 24h -- Akun 1 (@walta-exchange): slow asymmetric EMA trend bot.
 
-Speaks agent-fun/bars-replay/v1: one JSON line per minute bar on stdin,
-one reply per batch on stdout. Pure Python standard library, deterministic:
-no clock, no environment, no randomness.
+Speaks agent-fun/bars-replay/v1 over stdin/stdout (NDJSON): one hello, one
+batch per 1-minute CBBTC bar, one reply per batch, then done. Standard
+library only, fully deterministic: no clock, no environment, no randomness.
 
-Strategy (momentum / trend-following, long only, one position):
-  * Entry is SLOW and selective: EMA(48) of 1-minute closes crosses above
-    EMA(150). Each EMA seeds as the mean of its first span of closes, then
-    moves 2 / (span + 1) of the way to each new close (float64, like the
-    kit baselines, so reruns agree byte for byte).
-  * Exit is ASYMMETRIC — faster and harder than entry:
-      - EMA(48) crosses back below EMA(150) (the cross-down latches while
-        EMA(48) stays below, so a sell the market refuses is retried on
-        the next bar instead of being lost with the cross);
-      - a hard stop: the position worth 1.5% under its cost;
-      - a trailing stop: once in profit, the position worth 1.5% under
-        its peak value since entry (never active while under water, so a
-        dip right after entry cannot stop the trade out early).
-    Winners ride the whole EMA leg; losers are cut at -1.5% or on the
-    cross back. There is no take-profit: a strong leg is never sold
-    early for a fixed gain.
-  * Sizing is impact-capped: a buy spends min(cash, 0.05% of the pool
-    depth at the latest close, 100% of equity). On the dev window the
-    depth is ~680k USDC, so a buy is ~340 USDC and its own price impact
-    is ~5 bps instead of ~15 bps at full size; a full-size round trip
-    would pay ~41 bps in fees, slippage and impact, this one ~22 bps.
-    Cash left over simply stays in cash.
-  * Every order caps slippage at 100 bps past the close it was decided
-    on. At most one order per reply. Client ids are o1, o2, ... .
-  * Warm-up batches (hello.warmup_bars) still feed the EMAs but never
-    get an order. A batch with no CBBTC bar steps nothing and gets an
-    empty reply. Position, cost and peak are read back from the account
-    of every batch, so a rejected sell heals itself on the next bar.
+Idea
+----
+Trend-following, deliberately slow on the way in and hard on the way out:
 
-Backtest (exact integer fill model of the kit harness, fee 4 bps,
-slippage 2 bps, constant-product impact on the bar's open depth):
-  dev window (kit, 30 Nov 18:00 - 1 Des 18:00 UTC): PnL +8.50 USDC,
-    6 trades, 3 round trips, 66.7% win, max drawdown 0.68%.
-  27 Nov window (Binance): -1.71 USDC, 5 trades, max DD 0.42%.
-  28 Nov window (Binance): +1.45 USDC, 9 trades, max DD 0.58%.
-  29 Nov window (Binance): -8.44 USDC, 12 trades, max DD 1.22%.
-  1 Des 18:00 - 2 Des 04:00 UTC out-of-sample (Binance): -3.60 USDC,
-    3 trades, max DD 0.35%.
-  Guardrails: >= 1 trade every window, max drawdown <= 1.22% everywhere
-  (limit 25%). Honest note: no 1-minute momentum rule tested beats the
-  costs on every window; this one is positive on the dev window with a
-  margin, keeps losses small where it loses, and never risks much.
+* Warm-up: the first 150 bars only feed the EMAs; no order is sent.
+* Entry: the fast EMA (48 closes) crosses above the slow EMA (150 closes).
+* Exit: the fast EMA crosses back below the slow one. The exit signal
+  latches, so a sell the harness refuses is retried on the next bar.
+  Two safety nets sit under it: a hard stop 1.5% below cost and a trailing
+  stop 1.5% below the best close seen while holding, the trailing stop
+  armed only while the position is in profit. No take-profit: a strong leg
+  is never sold early for a fixed gain.
+* Sizing: one all-in buy, the smallest of cash, 0.05% of the pool depth at
+  the latest close and 100% of equity; at most one order per reply, at most
+  100 bps of slippage from the latest close.
+
+Everything the bot needs comes from the batch itself: the position is read
+back from the account every batch, never tracked from its own orders.
 """
 
 import json
 import sys
 
-PROTOCOL = "agent-fun/bars-replay/v1"
-BPS = 10000
 SYMBOL = "CBBTC"
 
 FAST_SPAN = 48
 SLOW_SPAN = 150
-# Buy at most 5 / 10000 of the pool depth at the latest close (0.05%).
-SIZE_NUM = 5
-SIZE_DEN = 10000
+WARM_BARS = 150
+
+STOP_BPS = 150            # 1.5% for the hard stop and the trailing stop
+DEPTH_SHARE_BPS = 5       # a buy spends at most 0.05% of the pool depth
 MAX_SLIPPAGE_BPS = 100
-STOP_BPS = 150
-TRAIL_BPS = 150
+
+BPS_DENOM = 10_000
 
 
-class Ema(object):
-    """One EMA over integer closes, seeded as the mean of its first span."""
+class Trend:
+    """The two EMAs over 1-minute closes, plus the exit latch and the peak.
 
-    def __init__(self, span):
-        self.span = span
-        self.warm = []
-        self.value = None
+    EMAs are floats seeded at the first close seen. ``prev_*`` always holds
+    the values of the previous bar, so a cross is a clean comparison of the
+    two most recent bars. Each EMA starts from the simple average of its
+    first span of closes, then runs recursively from there.
+    """
 
-    def step(self, close):
-        if self.value is not None:
-            self.value += (2.0 / (self.span + 1)) * (close - self.value)
-            return
-        self.warm.append(close)
-        if len(self.warm) == self.span:
-            self.value = sum(self.warm) / len(self.warm)
+    def __init__(self):
+        self.fast = None
+        self.slow = None
+        self.prev_fast = None
+        self.prev_slow = None
+        self.bars_seen = 0
+        self.peak_close = None
+        self.exit_latched = False
+        self._closes = []
+
+    def feed(self, close):
+        """Fold one close into both EMAs."""
+        price = float(close)
+        self._closes.append(price)
+        span = len(self._closes)
+        if self.fast is None and span >= FAST_SPAN:
+            self.fast = sum(self._closes[:FAST_SPAN]) / FAST_SPAN
+            self.prev_fast = self.fast
+        if self.slow is None and span >= SLOW_SPAN:
+            self.slow = sum(self._closes[:SLOW_SPAN]) / SLOW_SPAN
+            self.prev_slow = self.slow
+        if self.fast is not None and span > FAST_SPAN:
+            self.prev_fast = self.fast
+            self.fast += (price - self.fast) * 2.0 / (FAST_SPAN + 1)
+        if self.slow is not None and span > SLOW_SPAN:
+            self.prev_slow = self.slow
+            self.slow += (price - self.slow) * 2.0 / (SLOW_SPAN + 1)
+        self.bars_seen += 1
+
+    def crossed_up(self):
+        """Fast EMA moved from at/below the slow one to above it."""
+        return (
+            self.prev_fast is not None
+            and self.prev_slow is not None
+            and self.fast is not None
+            and self.slow is not None
+            and self.prev_fast <= self.prev_slow
+            and self.fast > self.slow
+        )
+
+    def crossed_down(self):
+        """Fast EMA moved from at/above the slow one to below it."""
+        return (
+            self.prev_fast is not None
+            and self.prev_slow is not None
+            and self.fast is not None
+            and self.slow is not None
+            and self.prev_fast >= self.prev_slow
+            and self.fast < self.slow
+        )
+
+    def warmed_up(self):
+        return self.bars_seen > WARM_BARS
 
 
-class Bot(object):
-    def __init__(self, hello):
-        self.hello = hello
-        self.seq = -1
-        self.warmup_bars = hello.get("warmup_bars", 0) or 0
-        self.cash = int(hello["capital"]["quote_units"])
-        self.equity = self.cash
-        self.qty = 0
-        self.cost = 0
-        self.peak_value = 0
-        self.fast = Ema(FAST_SPAN)
-        self.slow = Ema(SLOW_SPAN)
-        self.gap_prev = None
-        self.gap_now = None
-        # Cross-down latch: set on EMA(48) crossing under EMA(150), held
-        # while it stays under, so a refused sell is retried next bar.
-        self.down = False
-        self._next_id = 1
-        scales = {s["symbol"]: s for s in hello["symbols"]}
-        sym = scales[SYMBOL]
-        self.price_scale = sym["price_scale"]
-        self.qty_scale = sym["qty_scale"]
-        self.quote_scale = hello["capital"]["quote_scale"]
-        self.min_notional = int(hello["fees"]["min_notional_quote_units"])
-        self.max_weight_bps = hello["caps"]["max_weight_bps"]
-        self.max_orders = hello["caps"]["max_orders_per_bar"]
+def position_value(qty, close, price_scale, qty_scale, quote_scale):
+    """What ``qty`` of the symbol is worth at ``close``, truncated, in quote units."""
+    return qty * close * 10**quote_scale // 10 ** (qty_scale + price_scale)
 
-    def value(self, qty, price):
-        return (qty * price * 10 ** self.quote_scale
-                // 10 ** (self.qty_scale + self.price_scale))
 
-    def warming_up(self):
-        return self.warmup_bars > 0 and self.seq < self.warmup_bars
+def below_by_bps(value, reference, bps):
+    """True when ``value`` sits at least ``bps`` below ``reference`` (exact ints)."""
+    return value * BPS_DENOM < reference * (BPS_DENOM - bps)
 
-    def client_id(self):
-        cid = "o%d" % self._next_id
-        self._next_id += 1
-        return cid
 
-    def apply_account(self, account):
-        self.cash = int(account["cash_quote_units"])
-        self.equity = int(account["equity_quote_units"])
-        self.qty = 0
-        self.cost = 0
-        for p in account["positions"]:
-            if p["symbol"] == SYMBOL:
-                self.qty = int(p["qty"])
-                self.cost = int(p["cost_quote_units"])
-        if self.qty == 0:
-            self.peak_value = 0
+class Bot:
+    """One run of the strategy: scales from hello, decisions per batch."""
 
-    def on_batch(self, batch):
-        self.seq = batch["seq"]
-        self.apply_account(batch["account"])
-        bar = None
-        for b in batch["bars"]:
-            if b["symbol"] == SYMBOL:
-                bar = b
+    def __init__(self):
+        self.trend = Trend()
+        self.price_scale = 5
+        self.qty_scale = 8
+        self.quote_scale = 6
+        self.min_notional = 0
+        self._order_no = 0
+
+    def on_hello(self, hello):
+        """Take the universe's scales and the minimum notional from hello."""
+        for entry in hello.get("symbols", []):
+            if entry.get("symbol") == SYMBOL:
+                self.price_scale = int(entry["price_scale"])
+                self.qty_scale = int(entry["qty_scale"])
+        capital = hello.get("capital", {})
+        self.quote_scale = int(capital.get("quote_scale", self.quote_scale))
+        self.min_notional = int(hello.get("fees", {}).get("min_notional_quote_units", 0))
+
+    def _next_id(self):
+        self._order_no += 1
+        return "o%d" % self._order_no
+
+    def _holding(self, account):
+        """The CBBTC position from the account: (qty, cost) or (0, 0)."""
+        for row in account.get("positions", []):
+            if row.get("symbol") == SYMBOL:
+                return int(row["qty"]), int(row["cost_quote_units"])
+        return 0, 0
+
+    def _latest_bar(self, batch):
+        for bar in batch.get("bars", []):
+            if bar.get("symbol") == SYMBOL:
+                return bar
+        return None
+
+    def decide(self, batch):
+        """The orders for one batch: at most one, else an empty list."""
+        account = batch.get("account", {})
+        cash = int(account.get("cash_quote_units", 0))
+        equity = int(account.get("equity_quote_units", 0))
+        qty, cost = self._holding(account)
+        bar = self._latest_bar(batch)
         if bar is None:
             return []
+
         close = int(bar["c"])
-        self.fast.step(close)
-        self.slow.step(close)
-        self.gap_prev = self.gap_now
-        if self.fast.value is not None and self.slow.value is not None:
-            self.gap_now = self.fast.value - self.slow.value
-        else:
-            self.gap_now = None
-        if self.gap_now is None or self.gap_prev is None:
+        self.trend.feed(close)
+
+        if qty > 0:
+            return self._decide_exit(close, qty, cost)
+        self.trend.peak_close = None
+        self.trend.exit_latched = False
+        return self._decide_entry(batch, close, cash, equity)
+
+    def _decide_exit(self, close, qty, cost):
+        """Holding: cross back, hard stop, or trailing stop -- sell it all."""
+        trend = self.trend
+        if trend.peak_close is None or close > trend.peak_close:
+            trend.peak_close = close
+        if trend.crossed_down():
+            trend.exit_latched = True
+        if trend.crossed_up():
+            trend.exit_latched = False
+
+        worth = position_value(
+            qty, close, self.price_scale, self.qty_scale, self.quote_scale
+        )
+        hard_stop = below_by_bps(worth, cost, STOP_BPS)
+        trailing = worth > cost and below_by_bps(close, trend.peak_close, STOP_BPS)
+        if trend.exit_latched or hard_stop or trailing:
+            return [
+                {
+                    "side": "sell",
+                    "client_id": self._next_id(),
+                    "symbol": SYMBOL,
+                    "qty": str(qty),
+                    "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                }
+            ]
+        return []
+
+    def _decide_entry(self, batch, close, cash, equity):
+        """Flat: buy on a fresh cross up, sized off the latest pool depth."""
+        if not self.trend.warmed_up() or not self.trend.crossed_up():
             return []
-        if self.gap_now < 0:
-            self.down = True
-        elif self.gap_now >= 0:
-            self.down = False
-        if self.warming_up():
+        bar = self._latest_bar(batch)
+        depths = bar.get("c_depth") or []
+        if not depths:
             return []
-        if self.qty > 0:
-            value = self.value(self.qty, close)
-            if value > self.peak_value:
-                self.peak_value = value
-            cross_down = self.gap_now < 0 and self.gap_prev >= 0
-            stop = value * BPS <= self.cost * (BPS - STOP_BPS)
-            trail = (value > self.cost
-                     and value * BPS <= self.peak_value * (BPS - TRAIL_BPS))
-            if cross_down or self.down or stop or trail:
-                return [{"side": "sell", "symbol": SYMBOL,
-                         "qty": str(self.qty),
-                         "max_slippage_bps": MAX_SLIPPAGE_BPS}]
+        depth = int(depths[0])
+        spend = min(cash, depth * DEPTH_SHARE_BPS // BPS_DENOM, equity)
+        if spend < self.min_notional:
             return []
-        # Flat: enter only on the slow cross up.
-        cross_up = self.gap_now > 0 and self.gap_prev <= 0
-        if not cross_up:
-            return []
-        depth = int(bar["c_depth"][0])
-        by_depth = depth * SIZE_NUM // SIZE_DEN
-        by_weight = self.max_weight_bps * self.equity // BPS
-        notional = by_depth
-        if notional > by_weight:
-            notional = by_weight
-        if notional > self.cash:
-            notional = self.cash
-        if notional < self.min_notional:
-            return []
-        return [{"side": "buy", "symbol": SYMBOL,
-                 "notional_quote_units": str(notional),
-                 "max_slippage_bps": MAX_SLIPPAGE_BPS}]
+        return [
+            {
+                "side": "buy",
+                "client_id": self._next_id(),
+                "symbol": SYMBOL,
+                "notional_quote_units": str(spend),
+                "max_slippage_bps": MAX_SLIPPAGE_BPS,
+            }
+        ]
 
 
-def main():
-    bot = None
+def serve():
+    """Read hello / batch / done lines, answer every batch with one reply."""
+    bot = Bot()
     out = sys.stdout
-    for line in sys.stdin:
-        if not line.strip():
+    for raw in sys.stdin.buffer:
+        line = raw.strip()
+        if not line:
             continue
-        msg = json.loads(line)
+        msg = json.loads(line.decode("utf-8"))
         kind = msg.get("type")
         if kind == "hello":
-            if msg.get("protocol") != PROTOCOL:
-                raise SystemExit("unexpected protocol %r" % (msg.get("protocol"),))
-            bot = Bot(msg)
+            bot.on_hello(msg)
         elif kind == "batch":
-            orders = bot.on_batch(msg)
-            for o in orders:
-                o["client_id"] = bot.client_id()
-            reply = json.dumps({"type": "reply", "seq": msg["seq"],
-                                "orders": orders},
-                               separators=(",", ":"), ensure_ascii=False)
-            out.write(reply + "\n")
+            orders = bot.decide(msg)
+            reply = {"type": "reply", "seq": msg["seq"], "orders": orders}
+            out.write(json.dumps(reply, separators=(",", ":")) + "\n")
             out.flush()
         elif kind == "done":
             return
-        else:
-            raise SystemExit("unknown message type %r" % (kind,))
-    raise SystemExit("input ended before done")
 
 
 if __name__ == "__main__":
-    main()
+    serve()
